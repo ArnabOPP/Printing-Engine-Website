@@ -14,6 +14,50 @@ const payments = [
   { id: 'cod', title: 'Cash on delivery', text: 'Pay in cash when your order arrives.' },
   { id: 'upi', title: 'UPI / online payment', text: 'We send you a secure payment link once we confirm your order.' },
 ];
+// What Razorpay will charge, to the paisa (the rest of the shop shows whole rupees).
+const exact = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 })}`;
+const ONLINE_TEXT = 'Pay now with UPI, cards or netbanking. Secured by Razorpay.';
+
+// Razorpay's payment window is loaded only when someone actually pays.
+let razorpayScript;
+function loadRazorpay() {
+  if (window.Razorpay) return Promise.resolve();
+  razorpayScript ||= new Promise((resolve, reject) => {
+    const el = document.createElement('script');
+    el.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    el.onload = resolve;
+    el.onerror = () => { razorpayScript = null; reject(new Error('Could not load the payment window. Check your connection and try again.')); };
+    document.head.appendChild(el);
+  });
+  return razorpayScript;
+}
+
+// Opens Razorpay for an order that is already placed. Resolves 'paid' or 'dismissed', and throws if it could not start.
+async function payOnline(order, { key }) {
+  const intent = await api('/api/payments/razorpay/order', { method: 'POST', body: { orderId: order.id } });
+  await loadRazorpay();
+  return new Promise((resolve, reject) => {
+    const box = new window.Razorpay({
+      key: intent.keyId || key,
+      order_id: intent.razorpayOrderId,
+      amount: intent.amount,
+      currency: intent.currency,
+      name: 'Printing Engine',
+      description: `Order ${order.id}`,
+      prefill: { name: order.customer.name, email: order.customer.email, contact: order.customer.phone },
+      theme: { color: '#b6ff00' },
+      // Razorpay's proof of payment goes to our server, which checks it before the order counts as paid.
+      handler: (r) => {
+        api('/api/payments/razorpay/verify', { method: 'POST', body: { orderId: order.id, ...r } })
+          .then(() => resolve('paid'))
+          .catch((e) => reject(e));
+      },
+      modal: { ondismiss: () => resolve('dismissed') },
+    });
+    box.on('payment.failed', () => { /* the customer can try again inside the same window */ });
+    box.open();
+  });
+}
 
 const EMPTY = { name: '', phone: '', email: '', line1: '', line2: '', city: '', state: '', pin: '', note: '' };
 
@@ -46,6 +90,13 @@ export default function Checkout() {
   const [pinInfo, setPinInfo] = useState(null); // what Delhivery says about the PIN code: { serviceable, cod, city, state }
   const { items: wishlist } = useWishlist();
   const { user, cloud } = useAuth();
+  const [online, setOnline] = useState({ online: false, keyId: '' }); // is Razorpay switched on at the server?
+  const [paying, setPaying] = useState(false);
+  const [payNote, setPayNote] = useState('');
+
+  useEffect(() => {
+    api('/api/payments/config').then((c) => setOnline({ online: Boolean(c.online), keyId: c.keyId || '' })).catch(() => {});
+  }, []);
 
   // Details from the signed-in account arrive a moment after the page opens; fill in anything still empty.
   useEffect(() => {
@@ -111,6 +162,30 @@ export default function Checkout() {
   const blur = (key) => () => setTouched((t) => ({ ...t, [key]: true }));
   const err = (key) => touched[key] && errors[key];
 
+  const canPayOnline = (o) => online.online && o.payment === 'upi' && o.paymentStatus !== 'paid' && !o.unpriced && (o.total ?? 0) >= 1;
+
+  // Used right after placing the order and again by the "Pay now" button if the window was closed.
+  const pay_ = async (order) => {
+    setPaying(true);
+    setPayNote('');
+    try {
+      const result = await payOnline(order, { key: online.keyId });
+      if (result === 'paid') {
+        setPlaced((p) => (p ? { ...p, paymentStatus: 'paid' } : p));
+        try {
+          const all = JSON.parse(localStorage.getItem('orders') || '[]');
+          localStorage.setItem('orders', JSON.stringify(all.map((o) => (o.id === order.id ? { ...o, paymentStatus: 'paid' } : o))));
+        } catch { /* ignore */ }
+      } else {
+        setPayNote('Payment was not completed. Your order is saved; you can pay now or we will send you a payment link.');
+      }
+    } catch (e) {
+      setPayNote(e.message || 'Payment could not be started. Your order is saved; we will send you a payment link.');
+    } finally {
+      setPaying(false);
+    }
+  };
+
   const place = async (e) => {
     e.preventDefault();
     if (sending) return;
@@ -144,7 +219,7 @@ export default function Checkout() {
           wishlist: wishlist.map(({ name, href }) => ({ name, href })),
         },
       });
-      const order = { id: sent.id, placedAt: sent.placedAt, customer: form, payment: pay, items, subtotal: sent.subtotal, discount: sent.discount, total: sent.total, coupon: coupon?.code || '', unpriced: sent.unpriced };
+      const order = { id: sent.id, placedAt: sent.placedAt, customer: form, payment: pay, items, subtotal: sent.subtotal, discount: sent.discount, total: sent.total, coupon: coupon?.code || '', unpriced: sent.unpriced, paymentStatus: pay === 'cod' ? 'cod' : 'pending' };
       // A copy stays on this device so it shows under "My account".
       try {
         const all = JSON.parse(localStorage.getItem('orders') || '[]');
@@ -156,6 +231,8 @@ export default function Checkout() {
       clear();
       items.forEach((i) => { if (i.designId) removeDesignAsset(i.designId).catch(() => {}); });
       setPlaced(order);
+      // Online payment: the order is saved first, then the payment window opens for exactly that order.
+      if (canPayOnline(order)) await pay_(order);
     } catch (err) {
       setFailure(err.message);
     } finally {
@@ -190,7 +267,17 @@ export default function Checkout() {
             <dt>Estimated total</dt>
             <dd><b>{rupees(placed.total ?? placed.subtotal)}</b>{placed.discount ? ` (you saved ${rupees(placed.discount)} with ${placed.coupon})` : ''}{placed.unpriced ? ` + ${placed.unpriced} item${placed.unpriced > 1 ? 's' : ''} priced at confirmation` : ''} (shipping confirmed with you)</dd>
           </dl>
-          <p className="co-note">Online payment is not connected yet, so nothing has been charged.</p>
+          {placed.paymentStatus === 'paid' && <p className="co-note co-paid" role="status"><Check size={14} strokeWidth={3} /> Payment of {exact(placed.total)} received. Thank you!</p>}
+          {placed.payment === 'upi' && placed.paymentStatus !== 'paid' && (
+            <>
+              {canPayOnline(placed)
+                ? <p className="co-note">Your order is saved but not paid yet.</p>
+                : <p className="co-note">Nothing has been charged. We will send you a secure payment link once we confirm the final price.</p>}
+              {payNote && <p className="co-alert" role="alert">{payNote}</p>}
+              {canPayOnline(placed) && <button type="button" className="btn btn-lime-solid" disabled={paying} onClick={() => pay_(placed)}>{paying ? 'Opening payment…' : `Pay ${exact(placed.total)} now`}</button>}
+            </>
+          )}
+          {placed.payment === 'cod' && <p className="co-note">Pay in cash when your order arrives.</p>}
           <div className="co-done-links">
             <Link to={`/track?order=${placed.id}`} className="btn btn-lime-solid">Track this order</Link>
             <Link to="/print-on-demand" className="btn btn-ghost">Design another product</Link>
@@ -257,12 +344,12 @@ export default function Checkout() {
               {payments.map((p) => (
                 <button key={p.id} type="button" role="radio" aria-checked={pay === p.id} className={`co-pay${pay === p.id ? ' on' : ''}`} onClick={() => setPay(p.id)}>
                   <strong>{p.title}</strong>
-                  <small>{p.text}</small>
+                  <small>{p.id === 'upi' && online.online ? ONLINE_TEXT : p.text}</small>
                   {pay === p.id && <span className="co-tick"><Check size={13} strokeWidth={3} /></span>}
                 </button>
               ))}
             </div>
-            <p className="co-note"><Lock size={13} /> Online payment is not connected yet. You will not be charged now.</p>
+            <p className="co-note"><Lock size={13} /> {online.online && pay === 'upi' ? 'You pay on the next step, after your order is saved. Items still to be priced are paid by link once confirmed.' : 'You will not be charged now.'}</p>
           </section>
         </div>
 
@@ -311,7 +398,7 @@ export default function Checkout() {
             <div className="total"><dt>Estimated total</dt><dd>{rupees(total)}</dd></div>
           </dl>
 
-          <button type="submit" className="btn btn-lime-solid co-go" disabled={sending}>{sending ? 'Placing your order…' : 'Place order'}</button>
+          <button type="submit" className="btn btn-lime-solid co-go" disabled={sending}>{sending ? 'Placing your order…' : pay === 'upi' && online.online ? 'Place order and pay' : 'Place order'}</button>
           {failure && <p className="co-alert" role="alert">{failure}</p>}
           {Object.keys(errors).length > 0 && Object.keys(touched).length > 0 && <p className="co-alert" role="alert">Please fix the highlighted fields.</p>}
           <Link to="/print-on-demand" className="opt-back"><ArrowLeft size={14} /> Keep shopping</Link>

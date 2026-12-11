@@ -70,3 +70,5 @@
   .co-grid { grid-template-columns: 1fr; }
   .co-card { padding: 18px; }
 }
+
+.co-paid { display: flex; align-items: center; gap: 6px; color: #15803d; font-weight: 600; }

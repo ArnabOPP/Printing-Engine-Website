@@ -94,3 +94,20 @@ By default customers' artwork is saved in `DATA_DIR/uploads` on the server. To k
 - Shoppers do not have logins. A customer's saved details and wishlist live in their own browser; the admin sees the wishlist they had when they ordered.
 - If one customer has several custom designs of the same product in one order, only the latest saved design of that product is attached.
 - The data store is a JSON file, which is fine for a small shop. If orders grow large, move to a real database by replacing `server/src/store.js`.
+
+## Online payments with Razorpay
+
+Customers who choose **UPI / online payment** pay in Razorpay's window right after placing the order (UPI, cards, netbanking, wallets). The server works out the amount, asks Razorpay to collect exactly that, and marks the order **paid** only after checking Razorpay's signature with your secret key. The paid order then appears in the admin as "Payment received" with the Razorpay payment id, and prepaid shipping unlocks by itself.
+
+1. In the Razorpay Dashboard, open **Account & Settings → API Keys** and generate keys. Start with **Test mode** (`rzp_test_…`).
+2. Put them in the server's environment (never in the website or in chat): `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`. Restart the server. Checkout switches on online payment by itself when both are set.
+3. **Webhook (recommended):** Dashboard → **Account & Settings → Webhooks → Add**. URL `https://YOUR-SERVER/api/webhooks/razorpay`, active events **payment.captured** and **order.paid**, and a secret you make up. Put the same secret in `RAZORPAY_WEBHOOK_SECRET`. This marks the order paid even if the customer closes the page right after paying.
+4. Make a test payment in Test mode (Razorpay shows test UPI and card details), then check the order in the admin.
+5. When happy, complete Razorpay's activation, swap in the **Live** keys (`rzp_live_…`) and a Live webhook, and restart.
+
+Good to know:
+- The amount charged is the items total after any coupon. **Shipping is not included**, as before; it is confirmed with the customer.
+- Orders with an item still to be priced cannot be paid online yet. They keep the old flow: you confirm the price and the payment by hand.
+- If the customer closes the window, the order stays saved as unpaid and the confirmation page has a "Pay now" button. Nothing is charged twice: one Razorpay payment order is kept per order.
+- Refunds are made from the Razorpay Dashboard.
+- Without `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`, checkout works exactly as before.

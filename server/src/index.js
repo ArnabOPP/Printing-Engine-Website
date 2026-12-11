@@ -15,6 +15,7 @@ import { pollActive } from './shipping.js';
 import { cleanupDispatchedAssets } from './assetRetention.js';
 import { acquireStoreLock } from './processLock.js';
 import { reviewsRouter } from './routes/reviews.js';
+import { paymentsRouter, razorpayWebhook } from './routes/payments.js';
 import { purgeRemovedReviews, cleanupReviewPhotos } from './reviewDeletion.js';
 import { mediaRouter, uploadsRouter } from './routes/media.js';
 import { syncAllImages, cleanupAbandonedImages } from './mediaStorage.js';
@@ -40,6 +41,8 @@ app.use('/api/reviews', reviewsRouter);
 
 // Orders can carry the customer's uploaded artwork, so this one route accepts a bigger body than the rest.
 app.use('/api/orders', express.json({ limit: '60mb' }), ordersRouter);
+// Razorpay signs the exact bytes it sends, so its webhook is read raw, before the JSON parser below.
+app.post('/api/webhooks/razorpay', express.raw({ type: '*/*', limit: '1mb' }), razorpayWebhook);
 app.use('/api/admin/uploads', express.json({ limit: '12mb' })); // website pictures, uploaded by signed-in admins
 app.use('/api/admin/custom-products/media', express.json({ limit: '12mb' }));
 app.use(express.json({ limit: '1mb' }));
@@ -51,6 +54,7 @@ app.use('/api/media', mediaRouter);
 app.use('/api/catalog', catalogRouter);
 app.use('/api/content', contentRouter);
 app.use('/api/coupons', couponRouter);
+app.use('/api/payments', paymentsRouter);
 app.use('/api/track', trackRouter);
 app.use('/api/shipping', shippingRouter);
 app.use('/api/webhooks', webhookRouter);
