@@ -44,7 +44,8 @@ async function payOnline(order, { key }) {
       currency: intent.currency,
       name: 'Printing Engine',
       description: `Order ${order.id}`,
-      prefill: { name: order.customer.name, email: order.customer.email, contact: order.customer.phone },
+      // Razorpay only fills the number in when it has the country code.
+      prefill: { name: order.customer.name, email: order.customer.email, contact: `+91${order.customer.phone.replace(/\D/g, '').slice(-10)}` },
       theme: { color: '#b6ff00' },
       // Razorpay's proof of payment goes to our server, which checks it before the order counts as paid.
       handler: (r) => {
